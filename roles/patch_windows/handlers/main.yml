@@ -1,0 +1,21 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# patch_windows/handlers/main.yml
+# ────────────────────────────────────────────────────────────────────────
+
+- name: Reboot Windows host
+  ansible.windows.win_reboot:
+    reboot_timeout: "{{ patch_reboot_timeout | default(600) }}"
+    pre_reboot_delay: 5
+    post_reboot_delay: 30
+    msg: "{{ patch_reboot_msg | default('Reboot initiated by Patching Calendar') }}"
+    test_command: whoami
+  when:
+    - patch_reboot_enabled | default(true) | bool
+  listen: "windows reboot required"
+
+- name: Wait for Windows host to come back online
+  ansible.builtin.wait_for_connection:
+    delay: 15
+    timeout: "{{ patch_reboot_timeout | default(600) }}"
+  listen: "windows reboot required"

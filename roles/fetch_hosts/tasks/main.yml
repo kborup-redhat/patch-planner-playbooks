@@ -1,0 +1,128 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# fetch_hosts/tasks/main.yml
+#
+# Queries the Patching Calendar API for hosts in a given patch group,
+# filters out disabled hosts, and writes a dynamic Ansible inventory
+# JSON file grouped by patch_type (security/full).
+# OS detection is handled at runtime via gather_facts in the patch step.
+# ────────────────────────────────────────────────────────────────────────
+
+- name: "Fetch hosts: Query API for patch group members"
+  ansible.builtin.uri:
+    url: "{{ pcal_api_url }}/api/v1/hosts/patch-groups/{{ patch_group_id }}/members?scheduled_only=true"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ pcal_api_token }}"
+      Accept: application/json
+    return_content: true
+    status_code: 200
+    timeout: 30
+  register: api_response
+  failed_when: api_response.status != 200
+  tags:
+    - fetch
+
+- name: "Fetch hosts: Parse API response"
+  ansible.builtin.set_fact:
+    raw_hosts: "{{ api_response.json }}"
+  tags:
+    - fetch
+
+- name: "Fetch hosts: Display total hosts returned from API"
+  ansible.builtin.debug:
+    msg: "API returned {{ raw_hosts | length }} host(s) for patch group {{ patch_group_id }}"
+  tags:
+    - fetch
+
+# ── Filter out hosts where patching is disabled ──────────────────────
+
+- name: "Fetch hosts: Filter to patching-enabled hosts only"
+  ansible.builtin.set_fact:
+    enabled_hosts: >-
+      {{
+        raw_hosts
+        | selectattr('patching_enabled', 'equalto', true)
+        | selectattr('is_active', 'equalto', true)
+        | list
+      }}
+  tags:
+    - fetch
+
+- name: "Fetch hosts: Display enabled host count"
+  ansible.builtin.debug:
+    msg: >-
+      {{ enabled_hosts | length }} of {{ raw_hosts | length }} host(s) are
+      active and patching-enabled
+  tags:
+    - fetch
+
+- name: "Fetch hosts: Warn if no hosts to patch"
+  ansible.builtin.debug:
+    msg: "WARNING: No eligible hosts found for patching. Workflow will continue but Step 2 will be a no-op."
+  when: enabled_hosts | length == 0
+  tags:
+    - fetch
+
+# ── Classify hosts into inventory groups ─────────────────────────────
+
+- name: "Fetch hosts: Initialize classified hosts list"
+  ansible.builtin.set_fact:
+    classified_hosts: []
+  tags:
+    - fetch
+
+- name: "Fetch hosts: Classify hosts by patch type"
+  ansible.builtin.set_fact:
+    classified_hosts: "{{ classified_hosts + [_entry] }}"
+  vars:
+    _user_labels: "{{ item.user_labels | default({}) }}"
+    _patch_type: "{{ _user_labels.get('patch_type', 'security') if _user_labels is mapping else 'security' }}"
+    _reboot_allowed: "{{ (_user_labels.get('reboot_allowed', 'true') | default('true') | lower) == 'true' if _user_labels is mapping else true }}"
+    _ansible_host: "{{ item.ansible_host | default(item.fqdn) | default(item.ip_address) | default(item.hostname) }}"
+    _entry:
+      id: "{{ item.id }}"
+      hostname: "{{ item.hostname }}"
+      fqdn: "{{ item.fqdn | default('') }}"
+      ip_address: "{{ item.ip_address | default('') }}"
+      ansible_host: "{{ _ansible_host | trim }}"
+      os_family: "{{ item.os_family | default('') }}"
+      os_version: "{{ item.os_version | default('') }}"
+      environment: "{{ item.environment | default('') }}"
+      patch_type: "{{ _patch_type | trim }}"
+      reboot_allowed: "{{ _reboot_allowed }}"
+      group_name: "patch_{{ _patch_type | trim }}"
+      variables: "{{ item.variables | default({}) }}"
+  loop: "{{ enabled_hosts }}"
+  loop_control:
+    label: "{{ item.hostname }}"
+  tags:
+    - fetch
+
+# ── Write dynamic inventory JSON via template ────────────────────────
+
+- name: "Fetch hosts: Render inventory file"
+  ansible.builtin.template:
+    src: inventory.json.j2
+    dest: "{{ patching_inventory_path | default('/tmp/patching_inventory.json') }}"
+    mode: "0644"
+  tags:
+    - fetch
+
+- name: "Fetch hosts: Write host list artifact for reporting step"
+  ansible.builtin.copy:
+    content: "{{ classified_hosts | to_nice_json }}"
+    dest: "{{ patching_hostlist_path | default('/tmp/patching_hostlist.json') }}"
+    mode: "0644"
+  tags:
+    - fetch
+
+- name: "Fetch hosts: Display group breakdown"
+  ansible.builtin.debug:
+    msg: |
+      Inventory written to {{ patching_inventory_path | default('/tmp/patching_inventory.json') }}
+      Group breakdown:
+        patch_security: {{ classified_hosts | selectattr('group_name', 'equalto', 'patch_security') | list | length }}
+        patch_full:     {{ classified_hosts | selectattr('group_name', 'equalto', 'patch_full')     | list | length }}
+  tags:
+    - fetch

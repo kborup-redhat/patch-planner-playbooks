@@ -1,0 +1,175 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# patch_windows/tasks/main.yml
+#
+# Applies security-only or full Windows updates using the win_updates
+# module.  Handles reboots via win_reboot.
+#
+# Variables:
+#   patch_mode       - "security" or "full"  (required, set by caller)
+#   patch_reboot_enabled  - true/false  (default: true)
+#   patch_reboot_timeout  - seconds     (default: 600)
+# ────────────────────────────────────────────────────────────────────────
+
+- name: "patch_windows: Execute patching with error handling"
+  tags:
+    - patch
+    - windows
+  block:
+
+    # ── Pre-flight ─────────────────────────────────────────────────
+
+    - name: "patch_windows: Display patching intent"
+      ansible.builtin.debug:
+        msg: >-
+          Patching {{ inventory_hostname }} in {{ patch_mode }} mode
+          (OS: {{ ansible_distribution | default('Windows') }}
+           {{ ansible_distribution_version | default('') }})
+
+    - name: "patch_windows: Set update categories based on patch_mode"
+      ansible.builtin.set_fact:
+        _win_categories: >-
+          {{
+            ['SecurityUpdates', 'CriticalUpdates']
+            if patch_mode == 'security'
+            else ['*']
+          }}
+
+    # ── Apply Windows Updates ──────────────────────────────────────
+
+    - name: "patch_windows: Search and install updates (security)"
+      ansible.windows.win_updates:
+        category_names: "{{ _win_categories }}"
+        state: installed
+        reboot: false
+        log_path: "C:\\Windows\\Temp\\patching_calendar_updates.log"
+      register: win_update_result
+      when: patch_mode == 'security'
+
+    - name: "patch_windows: Search and install updates (full)"
+      ansible.windows.win_updates:
+        state: installed
+        reboot: false
+        log_path: "C:\\Windows\\Temp\\patching_calendar_updates.log"
+      register: win_update_full_result
+      when: patch_mode == 'full'
+
+    - name: "patch_windows: Consolidate update result"
+      ansible.builtin.set_fact:
+        _win_result: "{{ win_update_result if (patch_mode == 'security') else win_update_full_result }}"
+
+    # ── Count packages updated ─────────────────────────────────────
+
+    - name: "patch_windows: Count updates installed"
+      ansible.builtin.set_fact:
+        packages_updated: "{{ _win_result.installed_update_count | default(0) }}"
+
+    - name: "patch_windows: Display update count"
+      ansible.builtin.debug:
+        msg: "{{ packages_updated }} update(s) installed on {{ inventory_hostname }}"
+
+    # ── Reboot handling ────────────────────────────────────────────
+
+    - name: "patch_windows: Check if reboot required"
+      ansible.builtin.set_fact:
+        reboot_required: "{{ _win_result.reboot_required | default(false) }}"
+      tags:
+        - reboot
+
+    - name: "patch_windows: Display reboot status"
+      ansible.builtin.debug:
+        msg: >-
+          Reboot required: {{ reboot_required }}.
+          Reboot enabled: {{ patch_reboot_enabled | default(true) }}.
+      tags:
+        - reboot
+
+    - name: "patch_windows: Reboot if required and enabled"
+      ansible.windows.win_reboot:
+        reboot_timeout: "{{ patch_reboot_timeout | default(600) }}"
+        pre_reboot_delay: 5
+        post_reboot_delay: 30
+        msg: "{{ patch_reboot_msg | default('Reboot initiated by Patching Calendar') }}"
+        test_command: whoami
+      when:
+        - reboot_required | bool
+        - patch_reboot_enabled | default(true) | bool
+      register: win_reboot_result
+      tags:
+        - reboot
+
+    - name: "patch_windows: Install remaining updates after reboot"
+      ansible.windows.win_updates:
+        category_names: "{{ _win_categories if patch_mode == 'security' else omit }}"
+        state: installed
+        reboot: false
+        log_path: "C:\\Windows\\Temp\\patching_calendar_updates_post_reboot.log"
+      register: win_post_reboot_result
+      when:
+        - reboot_required | bool
+        - patch_reboot_enabled | default(true) | bool
+        - win_reboot_result is changed
+
+    - name: "patch_windows: Add post-reboot update count"
+      ansible.builtin.set_fact:
+        packages_updated: >-
+          {{ (packages_updated | int) + (win_post_reboot_result.installed_update_count | default(0) | int) }}
+      when:
+        - win_post_reboot_result is defined
+        - win_post_reboot_result is not skipped
+
+    - name: "patch_windows: Set reboot_performed fact"
+      ansible.builtin.set_fact:
+        reboot_performed: "{{ win_reboot_result is defined and win_reboot_result is changed }}"
+      tags:
+        - reboot
+
+    # ── Check for further pending reboots ──────────────────────────
+
+    - name: "patch_windows: Check pending reboot after updates"
+      ansible.windows.win_updates:
+        state: searched
+        category_names: "{{ _win_categories if patch_mode == 'security' else omit }}"
+      register: win_pending_check
+      failed_when: false
+      changed_when: false
+
+    - name: "patch_windows: Update reboot_required if still pending"
+      ansible.builtin.set_fact:
+        reboot_required: "{{ win_pending_check.reboot_required | default(false) }}"
+      when:
+        - win_pending_check is defined
+        - win_pending_check is not skipped
+
+    # ── Final status ───────────────────────────────────────────────
+
+    - name: "patch_windows: Set success result"
+      ansible.builtin.set_fact:
+        patch_result: success
+        patch_error_message: ""
+
+    - name: "patch_windows: Display result summary"
+      ansible.builtin.debug:
+        msg: >-
+          Host: {{ inventory_hostname }} |
+          Status: {{ patch_result }} |
+          Packages updated: {{ packages_updated }} |
+          Reboot required: {{ reboot_required }} |
+          Reboot performed: {{ reboot_performed | default(false) }}
+
+  # ── Error handling ─────────────────────────────────────────────────
+  rescue:
+    - name: "patch_windows: Record failure"
+      ansible.builtin.set_fact:
+        patch_result: failed
+        patch_error_message: >-
+          {{ ansible_failed_result.msg | default(ansible_failed_task.name | default('Unknown error')) }}
+        packages_updated: "{{ packages_updated | default(0) }}"
+        reboot_required: "{{ reboot_required | default(false) }}"
+        reboot_performed: false
+
+    - name: "patch_windows: Display failure details"
+      ansible.builtin.debug:
+        msg: >-
+          PATCHING FAILED on {{ inventory_hostname }}:
+          {{ patch_error_message }}

@@ -1,0 +1,27 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# Step 3 - Report patching results back to the Patching Calendar API.
+# ────────────────────────────────────────────────────────────────────────
+- name: Report patching results to Patching Calendar
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags:
+    - report
+
+  vars:
+    pcal_api_url: "{{ lookup('env', 'PCAL_API_URL') | default('http://patching-calendar:8000', true) }}"
+    pcal_api_token: "{{ lookup('env', 'PCAL_API_TOKEN') }}"
+
+  pre_tasks:
+    - name: Validate required variables
+      ansible.builtin.assert:
+        that:
+          - pcal_api_token | length > 0
+        fail_msg: "PCAL_API_TOKEN must be set for reporting."
+        quiet: true
+      tags:
+        - always
+
+  roles:
+    - report_results

@@ -1,0 +1,93 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# AAP Workflow Template Definition
+#
+# Import this into AAP via the awx CLI or the ansible.controller
+# collection (see templates/setup_aap.yml).
+#
+# Flow:
+#   fetch_hosts ──(success)──► patch_hosts ──(success OR failure)──► report_results
+# ────────────────────────────────────────────────────────────────────────
+
+name: "Patching Calendar - Patch Workflow"
+description: >-
+  Three-step automated patching workflow driven by the Patching Calendar
+  application: Fetch eligible hosts, apply patches (Linux and Windows),
+  and report results back to the API.
+organization: Default
+allow_simultaneous: false
+ask_variables_on_launch: true
+
+survey_enabled: true
+survey_spec:
+  name: "Patch Workflow Survey"
+  description: "Parameters for the patching workflow"
+  spec:
+    - question_name: "Patch Group ID"
+      question_description: "UUID of the patch group to process (from Patching Calendar)"
+      variable: patch_group_id
+      type: text
+      required: true
+      min: 36
+      max: 36
+      default: ""
+
+    - question_name: "Enable reboots?"
+      question_description: "Whether to reboot hosts that require it after patching"
+      variable: patch_reboot_enabled
+      type: multiplechoice
+      required: false
+      choices:
+        - "true"
+        - "false"
+      default: "true"
+
+    - question_name: "Batch size (serial)"
+      question_description: "How many hosts to patch at once (number or percentage)"
+      variable: patch_serial
+      type: text
+      required: false
+      default: "100%"
+
+extra_vars:
+  patch_group_id: ""
+
+workflow_nodes:
+  # ── Node 1: Fetch Hosts ────────────────────────────────────────────
+  - identifier: fetch_hosts
+    unified_job_template:
+      name: "01 - Fetch Hosts for Patching"
+      type: job_template
+    extra_data:
+      patch_group_id: "{{ patch_group_id }}"
+    success_nodes:
+      - identifier: patch_hosts
+    failure_nodes: []
+    always_nodes: []
+    credentials: []
+
+  # ── Node 2: Patch Hosts ────────────────────────────────────────────
+  - identifier: patch_hosts
+    unified_job_template:
+      name: "02 - Patch Hosts"
+      type: job_template
+    extra_data:
+      patch_reboot_enabled: "{{ patch_reboot_enabled | default(true) }}"
+      patch_serial: "{{ patch_serial | default('100%') }}"
+    success_nodes:
+      - identifier: report_results
+    failure_nodes:
+      - identifier: report_results
+    always_nodes: []
+    credentials: []
+
+  # ── Node 3: Report Results ─────────────────────────────────────────
+  - identifier: report_results
+    unified_job_template:
+      name: "03 - Report Patching Results"
+      type: job_template
+    extra_data: {}
+    success_nodes: []
+    failure_nodes: []
+    always_nodes: []
+    credentials: []

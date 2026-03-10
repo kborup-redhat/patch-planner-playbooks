@@ -1,0 +1,223 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# patch_linux/tasks/main.yml
+#
+# Applies security-only or full OS patches on Linux hosts.
+# Supports dnf/yum (RHEL, CentOS, Fedora, Rocky, Alma) and
+# apt (Debian, Ubuntu).
+#
+# Variables:
+#   patch_mode       - "security" or "full"  (required, set by caller)
+#   patch_reboot_enabled  - true/false  (default: true)
+#   patch_reboot_timeout  - seconds     (default: 600)
+# ────────────────────────────────────────────────────────────────────────
+
+- name: "patch_linux: Execute patching with error handling"
+  tags:
+    - patch
+    - linux
+  block:
+
+    # ── Pre-flight ─────────────────────────────────────────────────
+
+    - name: "patch_linux: Record start time"
+      ansible.builtin.set_fact:
+        _patch_start: "{{ ansible_date_time.epoch }}"
+
+    - name: "patch_linux: Display patching intent"
+      ansible.builtin.debug:
+        msg: >-
+          Patching {{ inventory_hostname }} in {{ patch_mode }} mode
+          (OS: {{ ansible_distribution | default('unknown') }}
+           {{ ansible_distribution_version | default('') }},
+           pkg manager: {{ ansible_pkg_mgr | default('unknown') }})
+
+    # ── Detect package manager ─────────────────────────────────────
+
+    - name: "patch_linux: Detect package manager"
+      ansible.builtin.set_fact:
+        _pkg_mgr: "{{ ansible_pkg_mgr | default('dnf') }}"
+
+    # ── DNF / YUM patching ─────────────────────────────────────────
+
+    - name: "patch_linux [dnf]: Apply security updates"
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        security: true
+        update_cache: true
+      register: dnf_security_result
+      when:
+        - _pkg_mgr in ['dnf', 'yum']
+        - patch_mode == 'security'
+
+    - name: "patch_linux [dnf]: Apply full updates"
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        update_cache: true
+      register: dnf_full_result
+      when:
+        - _pkg_mgr in ['dnf', 'yum']
+        - patch_mode == 'full'
+
+    - name: "patch_linux [dnf]: Consolidate dnf result"
+      ansible.builtin.set_fact:
+        _dnf_result: "{{ dnf_security_result if (patch_mode == 'security') else dnf_full_result }}"
+      when: _pkg_mgr in ['dnf', 'yum']
+
+    # ── APT patching ───────────────────────────────────────────────
+
+    - name: "patch_linux [apt]: Update apt cache"
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 0
+      when: _pkg_mgr == 'apt'
+
+    - name: "patch_linux [apt]: Install unattended-upgrades for security mode"
+      ansible.builtin.apt:
+        name: unattended-upgrades
+        state: present
+      when:
+        - _pkg_mgr == 'apt'
+        - patch_mode == 'security'
+
+    - name: "patch_linux [apt]: Apply security updates only"
+      ansible.builtin.command:
+        cmd: unattended-upgrades --verbose
+      register: apt_security_result
+      changed_when: >-
+        'All upgrades installed' in apt_security_result.stdout
+        or 'Packages that will be upgraded' in apt_security_result.stdout
+      failed_when: apt_security_result.rc != 0
+      when:
+        - _pkg_mgr == 'apt'
+        - patch_mode == 'security'
+
+    - name: "patch_linux [apt]: Apply full dist-upgrade"
+      ansible.builtin.apt:
+        upgrade: dist
+        dpkg_options: "force-confdef,force-confold"
+      register: apt_full_result
+      when:
+        - _pkg_mgr == 'apt'
+        - patch_mode == 'full'
+
+    # ── Count packages updated ─────────────────────────────────────
+
+    - name: "patch_linux: Count packages updated (dnf/yum)"
+      ansible.builtin.set_fact:
+        packages_updated: "{{ _dnf_result.results | default([]) | length }}"
+      when: _pkg_mgr in ['dnf', 'yum']
+
+    - name: "patch_linux: Count packages updated (apt full)"
+      ansible.builtin.set_fact:
+        packages_updated: "{{ apt_full_result.stdout_lines | default([]) | select('match', '^Inst ') | list | length }}"
+      when:
+        - _pkg_mgr == 'apt'
+        - patch_mode == 'full'
+        - apt_full_result is defined
+
+    - name: "patch_linux: Count packages updated (apt security)"
+      ansible.builtin.set_fact:
+        packages_updated: "{{ apt_security_result.stdout_lines | default([]) | select('match', '.*Inst.*') | list | length }}"
+      when:
+        - _pkg_mgr == 'apt'
+        - patch_mode == 'security'
+        - apt_security_result is defined
+
+    - name: "patch_linux: Default packages_updated to 0"
+      ansible.builtin.set_fact:
+        packages_updated: "{{ packages_updated | default(0) }}"
+
+    # ── Reboot handling ────────────────────────────────────────────
+
+    - name: "patch_linux: Check if reboot required (RHEL/dnf)"
+      ansible.builtin.command:
+        cmd: needs-restarting -r
+      register: needs_restarting
+      failed_when: false
+      changed_when: false
+      when: _pkg_mgr in ['dnf', 'yum']
+      tags:
+        - reboot
+
+    - name: "patch_linux: Check if reboot required (Debian/apt)"
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required_file
+      when: _pkg_mgr == 'apt'
+      tags:
+        - reboot
+
+    - name: "patch_linux: Set reboot_required fact"
+      ansible.builtin.set_fact:
+        reboot_required: >-
+          {{
+            (needs_restarting.rc | default(0) == 1)
+            if _pkg_mgr in ['dnf', 'yum']
+            else (reboot_required_file.stat.exists | default(false))
+          }}
+      tags:
+        - reboot
+
+    - name: "patch_linux: Display reboot status"
+      ansible.builtin.debug:
+        msg: >-
+          Reboot required: {{ reboot_required }}.
+          Reboot enabled: {{ patch_reboot_enabled | default(true) }}.
+      tags:
+        - reboot
+
+    - name: "patch_linux: Reboot host if required and enabled"
+      ansible.builtin.reboot:
+        msg: "{{ patch_reboot_msg | default('Reboot initiated by Patching Calendar') }}"
+        reboot_timeout: "{{ patch_reboot_timeout | default(600) }}"
+        pre_reboot_delay: 5
+        post_reboot_delay: 30
+        test_command: uptime
+      when:
+        - reboot_required | bool
+        - patch_reboot_enabled | default(true) | bool
+      register: reboot_result
+      tags:
+        - reboot
+
+    - name: "patch_linux: Set reboot_performed fact"
+      ansible.builtin.set_fact:
+        reboot_performed: "{{ reboot_result is defined and reboot_result is changed }}"
+      tags:
+        - reboot
+
+    # ── Final status ───────────────────────────────────────────────
+
+    - name: "patch_linux: Set success result"
+      ansible.builtin.set_fact:
+        patch_result: success
+        patch_error_message: ""
+
+    - name: "patch_linux: Display result summary"
+      ansible.builtin.debug:
+        msg: >-
+          Host: {{ inventory_hostname }} |
+          Status: {{ patch_result }} |
+          Packages updated: {{ packages_updated }} |
+          Reboot required: {{ reboot_required }} |
+          Reboot performed: {{ reboot_performed | default(false) }}
+
+  # ── Error handling ─────────────────────────────────────────────────
+  rescue:
+    - name: "patch_linux: Record failure"
+      ansible.builtin.set_fact:
+        patch_result: failed
+        patch_error_message: >-
+          {{ ansible_failed_result.msg | default(ansible_failed_task.name | default('Unknown error')) }}
+        packages_updated: "{{ packages_updated | default(0) }}"
+        reboot_required: "{{ reboot_required | default(false) }}"
+        reboot_performed: false
+
+    - name: "patch_linux: Display failure details"
+      ansible.builtin.debug:
+        msg: >-
+          PATCHING FAILED on {{ inventory_hostname }}:
+          {{ patch_error_message }}

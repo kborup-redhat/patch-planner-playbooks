@@ -1,0 +1,32 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# Step 1 - Fetch hosts from the Patching Calendar API and build a
+#           dynamic inventory file for the patching step.
+# ────────────────────────────────────────────────────────────────────────
+- name: Fetch hosts for patching from Patching Calendar
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags:
+    - fetch
+
+  vars:
+    pcal_api_url: "{{ lookup('env', 'PCAL_API_URL') | default('http://patching-calendar:8000', true) }}"
+    pcal_api_token: "{{ lookup('env', 'PCAL_API_TOKEN') }}"
+    patch_group_id: "{{ lookup('env', 'PCAL_PATCH_GROUP_ID') | default('', true) }}"
+
+  pre_tasks:
+    - name: Validate required variables
+      ansible.builtin.assert:
+        that:
+          - pcal_api_token | length > 0
+          - patch_group_id | length > 0
+        fail_msg: >-
+          PCAL_API_TOKEN and PCAL_PATCH_GROUP_ID must be set.
+          Export them as environment variables or pass them as extra_vars.
+        quiet: true
+      tags:
+        - always
+
+  roles:
+    - fetch_hosts

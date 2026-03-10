@@ -1,0 +1,183 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# report_results/tasks/main.yml
+#
+# Reads the patching results artifact and reports each host's outcome
+# back to the Patching Calendar API.
+# ────────────────────────────────────────────────────────────────────────
+
+# ── Load artifacts ───────────────────────────────────────────────────
+
+- name: "report_results: Check for results artifact"
+  ansible.builtin.stat:
+    path: "{{ patching_results_path | default('/tmp/patching_results.json') }}"
+  register: results_file
+  tags:
+    - report
+
+- name: "report_results: Fail if no results artifact found"
+  ansible.builtin.fail:
+    msg: >-
+      Results artifact not found at {{ patching_results_path | default('/tmp/patching_results.json') }}.
+      Step 2 (patching) may not have run or completed.
+  when: not results_file.stat.exists
+  tags:
+    - report
+
+- name: "report_results: Load results artifact"
+  ansible.builtin.slurp:
+    src: "{{ patching_results_path | default('/tmp/patching_results.json') }}"
+  register: results_raw
+  tags:
+    - report
+
+- name: "report_results: Parse results JSON"
+  ansible.builtin.set_fact:
+    patch_results: "{{ results_raw.content | b64decode | from_json }}"
+  tags:
+    - report
+
+- name: "report_results: Load host list artifact"
+  ansible.builtin.slurp:
+    src: "{{ patching_hostlist_path | default('/tmp/patching_hostlist.json') }}"
+  register: hostlist_raw
+  failed_when: false
+  tags:
+    - report
+
+- name: "report_results: Parse host list JSON"
+  ansible.builtin.set_fact:
+    host_list: "{{ (hostlist_raw.content | b64decode | from_json) if hostlist_raw is not failed else [] }}"
+  tags:
+    - report
+
+# ── Compute summary ──────────────────────────────────────────────────
+
+- name: "report_results: Compute summary statistics"
+  ansible.builtin.set_fact:
+    report_total: "{{ patch_results | length }}"
+    report_success: "{{ patch_results | selectattr('status', 'equalto', 'success') | list | length }}"
+    report_failed: "{{ patch_results | selectattr('status', 'equalto', 'failed') | list | length }}"
+    report_rebooted: "{{ patch_results | selectattr('reboot_performed', 'equalto', true) | list | length }}"
+    report_total_packages: >-
+      {{ patch_results | map(attribute='packages_updated') | map('int') | sum }}
+  tags:
+    - report
+
+- name: "report_results: Display summary"
+  ansible.builtin.debug:
+    msg: |
+      ╔══════════════════════════════════════════════════════════════╗
+      ║               PATCHING RESULTS SUMMARY                     ║
+      ╠══════════════════════════════════════════════════════════════╣
+      ║  Total hosts processed:   {{ '%4s' | format(report_total) }}                            ║
+      ║  Successful:              {{ '%4s' | format(report_success) }}                            ║
+      ║  Failed:                  {{ '%4s' | format(report_failed) }}                            ║
+      ║  Rebooted:                {{ '%4s' | format(report_rebooted) }}                            ║
+      ║  Total packages updated:  {{ '%4s' | format(report_total_packages) }}                            ║
+      ╚══════════════════════════════════════════════════════════════╝
+  tags:
+    - report
+
+# ── Report each host to the API ──────────────────────────────────────
+
+- name: "report_results: Update host compliance_status, last_patched_at, and detected OS"
+  ansible.builtin.uri:
+    url: "{{ pcal_api_url }}/api/v1/hosts/{{ item.host_id }}"
+    method: PUT
+    headers:
+      Authorization: "Bearer {{ pcal_api_token }}"
+      Content-Type: application/json
+    body_format: json
+    body:
+      compliance_status: "{{ 'compliant' if item.status == 'success' else 'non_compliant' }}"
+      last_patched_at: "{{ ansible_date_time.iso8601 | default(lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ')) }}"
+      os_family: "{{ item.detected_os_family | default(omit) }}"
+      os_version: "{{ item.detected_os_version | default(omit) }}"
+    status_code:
+      - 200
+      - 404  # host may have been removed between patching and reporting
+    timeout: 15
+  loop: "{{ patch_results }}"
+  loop_control:
+    label: "{{ item.hostname | default(item.host_id) }}"
+  register: api_update_results
+  failed_when: false
+  changed_when: api_update_results.status == 200
+  tags:
+    - report
+
+# ── Update host labels with last patch results ──────────────────────
+
+- name: "report_results: Update host labels with patch outcome"
+  ansible.builtin.uri:
+    url: "{{ pcal_api_url }}/api/v1/hosts/{{ item.host_id }}/labels"
+    method: PUT
+    headers:
+      Authorization: "Bearer {{ pcal_api_token }}"
+      Content-Type: application/json
+    body_format: json
+    body:
+      labels:
+        last_patch_status: "{{ item.status }}"
+        last_patch_mode: "{{ item.patch_mode | default('unknown') }}"
+        last_patch_packages: "{{ item.packages_updated | string }}"
+        last_patch_reboot: "{{ item.reboot_performed | string }}"
+        last_patch_error: "{{ item.error_message | default('') | truncate(200) }}"
+    status_code:
+      - 200
+      - 404
+    timeout: 15
+  loop: "{{ patch_results }}"
+  loop_control:
+    label: "{{ item.hostname | default(item.host_id) }}"
+  register: api_label_results
+  failed_when: false
+  changed_when: false
+  tags:
+    - report
+
+# ── Report failures ──────────────────────────────────────────────────
+
+- name: "report_results: List failed hosts"
+  ansible.builtin.debug:
+    msg: >-
+      FAILED: {{ item.hostname | default(item.host_id) }} --
+      {{ item.error_message | default('No error details') }}
+  loop: "{{ patch_results | selectattr('status', 'equalto', 'failed') | list }}"
+  loop_control:
+    label: "{{ item.hostname | default(item.host_id) }}"
+  when: (patch_results | selectattr('status', 'equalto', 'failed') | list | length) > 0
+  tags:
+    - report
+
+# ── Report API errors ────────────────────────────────────────────────
+
+- name: "report_results: Warn about API update failures"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: Failed to update API for host {{ item.item.hostname | default(item.item.host_id) }}
+      (HTTP {{ item.status | default('unknown') }})
+  loop: "{{ api_update_results.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.hostname | default(item.item.host_id) }}"
+  when:
+    - item.status is defined
+    - item.status not in [200]
+  tags:
+    - report
+
+# ── Clean up artifacts ────────────────────────────────────────────────
+
+- name: "report_results: Clean up temporary artifact files"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ patching_results_path | default('/tmp/patching_results.json') }}"
+    - "{{ patching_hostlist_path | default('/tmp/patching_hostlist.json') }}"
+    - "{{ patching_inventory_path | default('/tmp/patching_inventory.json') }}"
+  failed_when: false
+  tags:
+    - report
+    - cleanup

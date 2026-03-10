@@ -1,0 +1,383 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# setup_aap.yml
+#
+# Bootstraps AAP / AWX with all objects needed by the Patching Calendar
+# workflow: credentials, project, inventory, job templates, and the
+# workflow template.
+#
+# Prerequisites:
+#   pip install ansible.controller   (or awx.awx for older AWX)
+#
+# Usage:
+#   ansible-playbook templates/setup_aap.yml \
+#     -e controller_host=https://aap.example.com \
+#     -e controller_username=admin \
+#     -e controller_password=secret \
+#     -e pcal_api_url=http://patching-calendar:8000 \
+#     -e pcal_api_token=your-api-token \
+#     -e scm_url=https://github.com/your-org/patching-calendar.git
+# ────────────────────────────────────────────────────────────────────────
+
+- name: Set up Patching Calendar workflow in AAP
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    # AAP controller connection (override on CLI or via env)
+    controller_host: "{{ lookup('env', 'CONTROLLER_HOST') | default('https://localhost', true) }}"
+    controller_username: "{{ lookup('env', 'CONTROLLER_USERNAME') | default('admin', true) }}"
+    controller_password: "{{ lookup('env', 'CONTROLLER_PASSWORD') | default('', true) }}"
+    validate_certs: false
+
+    # Patching Calendar settings
+    pcal_api_url: "{{ lookup('env', 'PCAL_API_URL') | default('http://patching-calendar:8000', true) }}"
+    pcal_api_token: "{{ lookup('env', 'PCAL_API_TOKEN') | default('', true) }}"
+
+    # SCM / project settings
+    scm_url: "https://github.com/your-org/patching-calendar.git"
+    scm_branch: main
+    project_base_path: aap  # subdirectory within the repo
+
+    # Organization
+    organization: Default
+
+    # Execution environment
+    default_ee: "Default execution environment"
+
+    # Credentials
+    machine_credential_name: "Machine Credential"
+    windows_credential_name: "Windows Credential"
+
+  tasks:
+
+    # ── Validate prerequisites ──────────────────────────────────────
+
+    - name: Validate required variables
+      ansible.builtin.assert:
+        that:
+          - controller_host | length > 0
+          - controller_username | length > 0
+          - controller_password | length > 0
+          - pcal_api_token | length > 0
+        fail_msg: >-
+          controller_host, controller_username, controller_password, and
+          pcal_api_token are all required.
+        quiet: true
+
+    # ── Custom credential type for Patching Calendar API ────────────
+
+    - name: Create custom credential type for Patching Calendar API
+      ansible.controller.credential_type:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "Patching Calendar API Token"
+        description: "Bearer token for the Patching Calendar REST API"
+        kind: cloud
+        inputs:
+          fields:
+            - id: pcal_api_url
+              type: string
+              label: "API URL"
+            - id: pcal_api_token
+              type: string
+              label: "API Token"
+              secret: true
+          required:
+            - pcal_api_url
+            - pcal_api_token
+        injectors:
+          env:
+            PCAL_API_URL: "{{ '{{' }} pcal_api_url {{ '}}' }}"
+            PCAL_API_TOKEN: "{{ '{{' }} pcal_api_token {{ '}}' }}"
+        state: present
+
+    # ── Credential ──────────────────────────────────────────────────
+
+    - name: Create Patching Calendar API credential
+      ansible.controller.credential:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "Patching Calendar API Token"
+        organization: "{{ organization }}"
+        credential_type: "Patching Calendar API Token"
+        inputs:
+          pcal_api_url: "{{ pcal_api_url }}"
+          pcal_api_token: "{{ pcal_api_token }}"
+        state: present
+
+    # ── Project ─────────────────────────────────────────────────────
+
+    - name: Create Patching Calendar project
+      ansible.controller.project:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "Patching Calendar"
+        description: "Patching Calendar AAP playbooks and roles"
+        organization: "{{ organization }}"
+        scm_type: git
+        scm_url: "{{ scm_url }}"
+        scm_branch: "{{ scm_branch }}"
+        scm_update_on_launch: true
+        scm_clean: true
+        state: present
+      register: project_result
+
+    # ── Inventory ───────────────────────────────────────────────────
+
+    - name: Create Patching Calendar inventory
+      ansible.controller.inventory:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "Patching Calendar Inventory"
+        description: "Dynamic inventory built by the fetch_hosts step"
+        organization: "{{ organization }}"
+        state: present
+
+    - name: Create inventory source (dynamic script)
+      ansible.controller.inventory_source:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "Patching Calendar API"
+        inventory: "Patching Calendar Inventory"
+        source: scm
+        source_project: "Patching Calendar"
+        source_path: "aap/inventory/dynamic_inventory.py"
+        credential: "Patching Calendar API Token"
+        update_on_launch: false
+        overwrite: true
+        state: present
+
+    # ── Job Template: Step 1 - Fetch Hosts ──────────────────────────
+
+    - name: "Create job template: 01 - Fetch Hosts for Patching"
+      ansible.controller.job_template:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "01 - Fetch Hosts for Patching"
+        description: >-
+          Queries the Patching Calendar API for hosts in a patch group,
+          filters disabled hosts, and writes a dynamic inventory for patching.
+        organization: "{{ organization }}"
+        project: "Patching Calendar"
+        playbook: "aap/playbooks/01_fetch_hosts.yml"
+        inventory: "Patching Calendar Inventory"
+        credentials:
+          - "Patching Calendar API Token"
+        execution_environment: "{{ default_ee }}"
+        instance_groups:
+          - controlplane
+        job_type: run
+        verbosity: 1
+        timeout: 300
+        ask_variables_on_launch: true
+        use_fact_cache: true
+        state: present
+
+    # ── Job Template: Step 2 - Patch Hosts ──────────────────────────
+
+    - name: "Create job template: 02 - Patch Hosts"
+      ansible.controller.job_template:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "02 - Patch Hosts"
+        description: >-
+          Applies OS patches to Linux and Windows hosts from the dynamic
+          inventory generated by Step 1.  Handles reboots when required.
+        organization: "{{ organization }}"
+        project: "Patching Calendar"
+        playbook: "aap/playbooks/02_patch_hosts.yml"
+        inventory: "Patching Calendar Inventory"
+        credentials:
+          - "{{ machine_credential_name }}"
+          - "{{ windows_credential_name }}"
+        execution_environment: "{{ default_ee }}"
+        job_type: run
+        verbosity: 1
+        timeout: 7200
+        ask_variables_on_launch: true
+        become_enabled: true
+        forks: 25
+        use_fact_cache: true
+        extra_vars:
+          patch_reboot_enabled: true
+          patch_serial: "100%"
+        state: present
+
+    # ── Job Template: Step 3 - Report Results ───────────────────────
+
+    - name: "Create job template: 03 - Report Patching Results"
+      ansible.controller.job_template:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "03 - Report Patching Results"
+        description: >-
+          Reads patching results from Step 2 and reports outcomes back to
+          the Patching Calendar API.
+        organization: "{{ organization }}"
+        project: "Patching Calendar"
+        playbook: "aap/playbooks/03_report_results.yml"
+        inventory: "Patching Calendar Inventory"
+        credentials:
+          - "Patching Calendar API Token"
+        execution_environment: "{{ default_ee }}"
+        instance_groups:
+          - controlplane
+        job_type: run
+        verbosity: 1
+        timeout: 600
+        ask_variables_on_launch: false
+        use_fact_cache: true
+        state: present
+
+    # ── Workflow Template ───────────────────────────────────────────
+
+    - name: Create workflow template
+      ansible.controller.workflow_job_template:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        name: "Patching Calendar - Patch Workflow"
+        description: >-
+          Three-step workflow: Fetch eligible hosts from the Patching
+          Calendar API, apply patches (Linux and Windows), and report
+          results back.
+        organization: "{{ organization }}"
+        allow_simultaneous: false
+        ask_variables_on_launch: true
+        survey_enabled: true
+        survey_spec:
+          name: "Patch Workflow Survey"
+          description: "Parameters for the patching workflow"
+          spec:
+            - question_name: "Patch Group ID"
+              question_description: "UUID of the patch group to process"
+              variable: patch_group_id
+              type: text
+              required: true
+              min: 36
+              max: 36
+              default: ""
+            - question_name: "Enable reboots?"
+              question_description: "Whether to reboot hosts that require it"
+              variable: patch_reboot_enabled
+              type: multiplechoice
+              required: false
+              choices: "true\nfalse"
+              default: "true"
+            - question_name: "Batch size (serial)"
+              question_description: "How many hosts to patch at once"
+              variable: patch_serial
+              type: text
+              required: false
+              default: "100%"
+        state: present
+
+    # ── Workflow Nodes ──────────────────────────────────────────────
+
+    - name: "Add workflow node: fetch_hosts"
+      ansible.controller.workflow_job_template_node:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        workflow_job_template: "Patching Calendar - Patch Workflow"
+        identifier: fetch_hosts
+        unified_job_template: "01 - Fetch Hosts for Patching"
+        organization: "{{ organization }}"
+        state: present
+
+    - name: "Add workflow node: patch_hosts"
+      ansible.controller.workflow_job_template_node:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        workflow_job_template: "Patching Calendar - Patch Workflow"
+        identifier: patch_hosts
+        unified_job_template: "02 - Patch Hosts"
+        organization: "{{ organization }}"
+        state: present
+
+    - name: "Add workflow node: report_results"
+      ansible.controller.workflow_job_template_node:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        workflow_job_template: "Patching Calendar - Patch Workflow"
+        identifier: report_results
+        unified_job_template: "03 - Report Patching Results"
+        organization: "{{ organization }}"
+        state: present
+
+    # ── Wire up workflow edges ──────────────────────────────────────
+
+    - name: "Link: fetch_hosts --(success)--> patch_hosts"
+      ansible.controller.workflow_job_template_node:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        workflow_job_template: "Patching Calendar - Patch Workflow"
+        identifier: fetch_hosts
+        unified_job_template: "01 - Fetch Hosts for Patching"
+        organization: "{{ organization }}"
+        success_nodes:
+          - identifier: patch_hosts
+        state: present
+
+    - name: "Link: patch_hosts --(success OR failure)--> report_results"
+      ansible.controller.workflow_job_template_node:
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ validate_certs }}"
+        workflow_job_template: "Patching Calendar - Patch Workflow"
+        identifier: patch_hosts
+        unified_job_template: "02 - Patch Hosts"
+        organization: "{{ organization }}"
+        success_nodes:
+          - identifier: report_results
+        failure_nodes:
+          - identifier: report_results
+        state: present
+
+    # ── Done ────────────────────────────────────────────────────────
+
+    - name: Display completion message
+      ansible.builtin.debug:
+        msg: |
+          AAP setup complete. The following objects were created:
+
+          Credential Type:  Patching Calendar API Token
+          Credential:       Patching Calendar API Token
+          Project:          Patching Calendar
+          Inventory:        Patching Calendar Inventory
+          Job Templates:
+            - 01 - Fetch Hosts for Patching    (controlplane)
+            - 02 - Patch Hosts                 (execution nodes)
+            - 03 - Report Patching Results     (controlplane)
+          Workflow:         Patching Calendar - Patch Workflow
+
+          To launch:
+            awx workflow_job_templates launch "Patching Calendar - Patch Workflow" \
+              --extra_vars '{"patch_group_id": "<UUID>"}'

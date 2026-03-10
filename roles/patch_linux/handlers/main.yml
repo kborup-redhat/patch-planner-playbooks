@@ -1,0 +1,21 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# patch_linux/handlers/main.yml
+# ────────────────────────────────────────────────────────────────────────
+
+- name: Reboot Linux host
+  ansible.builtin.reboot:
+    msg: "{{ patch_reboot_msg | default('Reboot initiated by Patching Calendar') }}"
+    reboot_timeout: "{{ patch_reboot_timeout | default(600) }}"
+    pre_reboot_delay: 5
+    post_reboot_delay: 30
+    test_command: uptime
+  when:
+    - patch_reboot_enabled | default(true) | bool
+  listen: "reboot required"
+
+- name: Wait for host to come back online
+  ansible.builtin.wait_for_connection:
+    delay: 10
+    timeout: "{{ patch_reboot_timeout | default(600) }}"
+  listen: "reboot required"

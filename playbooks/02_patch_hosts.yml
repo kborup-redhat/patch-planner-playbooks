@@ -1,0 +1,145 @@
+---
+# ────────────────────────────────────────────────────────────────────────
+# Step 2 - Apply patches to hosts using the dynamic inventory produced
+#           by Step 1.  OS is detected at runtime via gather_facts.
+#           Two plays cover security and full patch modes.
+# ────────────────────────────────────────────────────────────────────────
+
+- name: Patch hosts (security updates only)
+  hosts: patch_security
+  become: true
+  gather_facts: true
+  serial: "{{ patch_serial | default('100%') }}"
+  any_errors_fatal: false
+  tags:
+    - patch
+
+  tasks:
+    - name: Detect OS family from gathered facts
+      ansible.builtin.set_fact:
+        _detected_os: "{{ 'windows' if ansible_os_family | default('') | lower in ['windows'] else 'linux' }}"
+
+    - name: Apply Linux security patches
+      ansible.builtin.include_role:
+        name: patch_linux
+      vars:
+        patch_mode: security
+      when: _detected_os == 'linux'
+
+    - name: Apply Windows security patches
+      ansible.builtin.include_role:
+        name: patch_windows
+      vars:
+        patch_mode: security
+      when: _detected_os == 'windows'
+
+    - name: Update pcal_os_family from detected facts
+      ansible.builtin.set_fact:
+        pcal_os_family: "{{ ansible_os_family | default('') }}"
+        pcal_os_version: "{{ ansible_distribution_version | default('') }}"
+
+  post_tasks:
+    - name: Save security patch results to artifact
+      ansible.builtin.set_fact:
+        host_patch_result:
+          host_id: "{{ pcal_host_id }}"
+          hostname: "{{ inventory_hostname }}"
+          status: "{{ patch_result | default('success') }}"
+          packages_updated: "{{ packages_updated | default(0) }}"
+          reboot_required: "{{ reboot_required | default(false) }}"
+          reboot_performed: "{{ reboot_performed | default(false) }}"
+          error_message: "{{ patch_error_message | default('') }}"
+          patch_mode: security
+          detected_os_family: "{{ ansible_os_family | default('') }}"
+          detected_os_version: "{{ ansible_distribution_version | default('') }}"
+      changed_when: false
+      tags:
+        - always
+
+- name: Patch hosts (full updates)
+  hosts: patch_full
+  become: true
+  gather_facts: true
+  serial: "{{ patch_serial | default('100%') }}"
+  any_errors_fatal: false
+  tags:
+    - patch
+
+  tasks:
+    - name: Detect OS family from gathered facts
+      ansible.builtin.set_fact:
+        _detected_os: "{{ 'windows' if ansible_os_family | default('') | lower in ['windows'] else 'linux' }}"
+
+    - name: Apply Linux full patches
+      ansible.builtin.include_role:
+        name: patch_linux
+      vars:
+        patch_mode: full
+      when: _detected_os == 'linux'
+
+    - name: Apply Windows full patches
+      ansible.builtin.include_role:
+        name: patch_windows
+      vars:
+        patch_mode: full
+      when: _detected_os == 'windows'
+
+    - name: Update pcal_os_family from detected facts
+      ansible.builtin.set_fact:
+        pcal_os_family: "{{ ansible_os_family | default('') }}"
+        pcal_os_version: "{{ ansible_distribution_version | default('') }}"
+
+  post_tasks:
+    - name: Save full patch results to artifact
+      ansible.builtin.set_fact:
+        host_patch_result:
+          host_id: "{{ pcal_host_id }}"
+          hostname: "{{ inventory_hostname }}"
+          status: "{{ patch_result | default('success') }}"
+          packages_updated: "{{ packages_updated | default(0) }}"
+          reboot_required: "{{ reboot_required | default(false) }}"
+          reboot_performed: "{{ reboot_performed | default(false) }}"
+          error_message: "{{ patch_error_message | default('') }}"
+          patch_mode: full
+          detected_os_family: "{{ ansible_os_family | default('') }}"
+          detected_os_version: "{{ ansible_distribution_version | default('') }}"
+      changed_when: false
+      tags:
+        - always
+
+# ── Collect results into a single artifact file ──────────────────────
+- name: Write consolidated patch results artifact
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags:
+    - patch
+    - always
+
+  tasks:
+    - name: Build results list from all patched hosts
+      ansible.builtin.set_fact:
+        all_patch_results: >-
+          {{
+            groups.get('patch_security', [])
+            | union(groups.get('patch_full', []))
+            | map('extract', hostvars, 'host_patch_result')
+            | select('defined')
+            | list
+          }}
+      changed_when: false
+
+    - name: Write results artifact to disk
+      ansible.builtin.copy:
+        content: "{{ all_patch_results | to_nice_json }}"
+        dest: "{{ patching_results_path | default('/tmp/patching_results.json') }}"
+        mode: "0644"
+      changed_when: false
+
+    - name: Display summary
+      ansible.builtin.debug:
+        msg: >-
+          Patching complete.
+          Total hosts processed: {{ all_patch_results | length }}.
+          Successful: {{ all_patch_results | selectattr('status', 'equalto', 'success') | list | length }}.
+          Failed: {{ all_patch_results | selectattr('status', 'equalto', 'failed') | list | length }}.

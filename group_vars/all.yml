@@ -1,0 +1,15 @@
+---
+# ── Patching Calendar API connection ──────────────────────────────────
+pcal_api_url: "{{ lookup('env', 'PCAL_API_URL') | default('http://patching-calendar:8000', true) }}"
+pcal_api_token: "{{ lookup('env', 'PCAL_API_TOKEN') }}"
+
+# ── Reboot behaviour ─────────────────────────────────────────────────
+patch_reboot_enabled: true
+patch_reboot_timeout: 600       # seconds to wait for host to come back
+patch_reboot_msg: "Reboot initiated by Patching Calendar automated workflow"
+
+# ── Artifact paths ────────────────────────────────────────────────────
+# Intermediate files shared between workflow steps
+patching_inventory_path: /tmp/patching_inventory.json
+patching_hostlist_path: /tmp/patching_hostlist.json
+patching_results_path: /tmp/patching_results.json
